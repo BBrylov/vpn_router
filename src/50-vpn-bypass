@@ -1,0 +1,7 @@
+#!/bin/bash
+# $1 = interface name (e.g. tun0)
+# $2 = event (vpn-up, vpn-down, up, down, ...)
+case "$2" in
+    vpn-up)   exec /usr/local/bin/vpn-bypass apply  ;;
+    vpn-down) exec /usr/local/bin/vpn-bypass remove ;;
+esac

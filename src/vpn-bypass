@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG="${VPN_BYPASS_CONFIG:-/etc/vpn-bypass/config.yaml}"
+CACHE_DIR="${VPN_BYPASS_CACHE_DIR:-/var/cache/vpn-bypass}"
+CACHE="$CACHE_DIR/prefixes.txt"
+LAST_UPDATE="$CACHE_DIR/last-update"
+TAG="vpn-bypass"
+
+get_gateway() {
+    local line gw dev
+    line=$(ip route show default | grep -v 'dev tun' | head -1)
+    gw=$(echo "$line"  | awk '{for(i=1;i<=NF;i++) if($i=="via") print $(i+1)}')
+    dev=$(echo "$line" | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
+    [[ -n "$gw" && -n "$dev" ]] && echo "$gw $dev" || echo ""
+}
+
+cmd_update() {
+    local max_len as tmp
+    max_len=$(yq -r '.max_prefix_length // 24' "$CONFIG")
+    tmp=$(mktemp)
+    trap 'rm -f "$tmp" "${tmp}.s"' EXIT
+
+    while IFS= read -r as; do
+        if ! bgpq4 -4 -j "$as" | jq -r '.NN[] | .prefix' >> "$tmp"; then
+            logger -t "$TAG" "update failed: bgpq4 error for $as"
+            exit 1
+        fi
+    done < <(yq -r '.as_list[]' "$CONFIG")
+
+    yq -r '.extra_cidrs // [] | .[]' "$CONFIG" >> "$tmp"
+
+    awk -F'/' -v max="$max_len" '$2+0 <= max+0 && $0 != ""' "$tmp" \
+        | sort -u > "${tmp}.s"
+    mv "${tmp}.s" "$tmp"
+
+    mv "$tmp" "$CACHE"
+    trap - EXIT
+    date -Iseconds > "$LAST_UPDATE"
+
+    local count
+    count=$(wc -l < "$CACHE")
+    logger -t "$TAG" "updated cache: $count prefixes"
+}
+cmd_apply() {
+    if [[ ! -f "$CACHE" ]]; then
+        logger -t "$TAG" "apply failed: cache not found at $CACHE"
+        exit 1
+    fi
+
+    local gw_info gw dev
+    gw_info=$(get_gateway)
+    if [[ -z "$gw_info" ]]; then
+        logger -t "$TAG" "apply failed: no physical gateway found"
+        exit 1
+    fi
+    gw="${gw_info%% *}"
+    dev="${gw_info##* }"
+
+    local count=0
+    while IFS= read -r cidr; do
+        ip route add "$cidr" via "$gw" dev "$dev" 2>/dev/null || true
+        ((count++)) || true
+    done < "$CACHE"
+    logger -t "$TAG" "applied $count bypass routes via $gw ($dev)"
+}
+
+cmd_remove() {
+    [[ ! -f "$CACHE" ]] && exit 0
+    while IFS= read -r cidr; do
+        ip route del "$cidr" 2>/dev/null || true
+    done < "$CACHE"
+    logger -t "$TAG" "removed bypass routes"
+}
+cmd_status() {
+    local count=0 last_update="(never)" gw_info gw dev
+    [[ -f "$CACHE" ]]       && count=$(wc -l < "$CACHE")
+    [[ -f "$LAST_UPDATE" ]] && last_update=$(cat "$LAST_UPDATE")
+
+    gw_info=$(get_gateway)
+    gw="${gw_info%% *}"
+    dev="${gw_info##* }"
+
+    echo "Config:      $CONFIG"
+    echo "Cache:       $CACHE"
+    echo "Prefixes:    $count"
+    echo "Last update: $last_update"
+    echo "Gateway:     ${gw:-not found}${dev:+ dev $dev}"
+    echo ""
+    echo "Active bypass routes (first 10):"
+    if [[ -n "$gw" ]]; then
+        ip route show | grep -F "via $gw" | head -10 | sed 's/^/  /' || true
+    else
+        echo "  (gateway not found)"
+    fi
+}
+
+cmd_lookup() {
+    local do_add=false domain=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --add) do_add=true ;;
+            *)     domain="$1" ;;
+        esac
+        shift
+    done
+
+    if [[ -z "$domain" ]]; then
+        echo "Usage: vpn-bypass lookup [--add] <domain>" >&2
+        exit 1
+    fi
+
+    if ! command -v whois &>/dev/null; then
+        echo "Error: whois not installed. Install with: sudo pacman -S whois" >&2
+        exit 1
+    fi
+
+    local ip
+    ip=$(dig +short "$domain" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
+    if [[ -z "$ip" ]]; then
+        echo "Error: could not resolve $domain to an IPv4 address" >&2
+        exit 1
+    fi
+
+    echo "Domain:  $domain"
+    echo "IP:      $ip"
+
+    local whois_out asn org
+    whois_out=$(whois "$ip" 2>/dev/null)
+    asn=$(printf '%s\n' "$whois_out" \
+        | grep -iE '^(origin|OriginAS):[[:space:]]' \
+        | grep -oE 'AS[0-9]+' | head -1)
+
+    if [[ -z "$asn" ]]; then
+        echo "Error: could not determine ASN for $ip" >&2
+        echo "  Check manually: whois $ip | grep -i origin" >&2
+        exit 1
+    fi
+
+    org=$(printf '%s\n' "$whois_out" \
+        | grep -iE '^(org-name|orgname|OrgName|owner|netname):[[:space:]]' \
+        | head -1 | sed 's/^[^:]*:[[:space:]]*//')
+
+    echo "ASN:     $asn${org:+ ($org)}"
+
+    if $do_add; then
+        if yq -r '.as_list[]' "$CONFIG" 2>/dev/null | grep -qxF "$asn"; then
+            echo "$asn is already in $CONFIG"
+            exit 0
+        fi
+        python3 - << PYEOF
+import yaml
+cfg = yaml.safe_load(open("$CONFIG"))
+cfg.setdefault('as_list', []).append("$asn")
+with open("$CONFIG", 'w') as f:
+    yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True)
+PYEOF
+        echo "Added $asn to $CONFIG"
+        echo "Running vpn-bypass update..."
+        cmd_update
+        if ip link show tun0 &>/dev/null; then
+            echo "VPN is active — running vpn-bypass apply to add new routes..."
+            cmd_apply
+        fi
+    else
+        echo ""
+        echo "To route $domain outside VPN, run:"
+        echo "  sudo vpn-bypass lookup --add $domain"
+    fi
+}
+
+case "${1:-}" in
+    update) cmd_update ;;
+    apply)  cmd_apply  ;;
+    remove) cmd_remove ;;
+    status) cmd_status ;;
+    lookup) shift; cmd_lookup "$@" ;;
+    *) echo "Usage: vpn-bypass {update|apply|remove|status|lookup}" >&2; exit 1 ;;
+esac

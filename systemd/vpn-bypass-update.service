@@ -1,0 +1,10 @@
+[Unit]
+Description=Update vpn-bypass prefix cache
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/vpn-bypass update
+StandardOutput=journal
+StandardError=journal

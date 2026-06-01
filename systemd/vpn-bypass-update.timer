@@ -1,0 +1,9 @@
+[Unit]
+Description=Periodic update of vpn-bypass prefix cache
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=__INTERVAL__h
+
+[Install]
+WantedBy=timers.target
